@@ -933,7 +933,10 @@ static void parent_isr(const struct device *uart, void *user_data)
 	 * status is latched once per pass: latching acknowledges some sources.
 	 */
 	K_SPINLOCK(&data->lock) {
-		data->tx_filled = false;
+		/* A callback running in another context keeps its own fill guard */
+		if (!data->cb_busy) {
+			data->tx_filled = false;
+		}
 	}
 	uart_irq_update(uart);
 	do {
@@ -944,7 +947,9 @@ static void parent_isr(const struct device *uart, void *user_data)
 
 		K_SPINLOCK(&data->lock) {
 			cts_off = data->tx_irq_en && !cts_allows_tx(dev);
-			data->tx_filled = false;
+			if (!data->cb_busy) {
+				data->tx_filled = false;
+			}
 		}
 		if (cts_off) {
 			/*
