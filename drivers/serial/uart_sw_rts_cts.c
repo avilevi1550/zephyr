@@ -368,6 +368,8 @@ struct sw_rts_cts_data {
 	bool cb_masked;
 	/* Consumer callback is running from kick_work, not the parent's ISR */
 	bool in_kick;
+	/* Buffered: the consumer filled the parent since parent_isr() latched it */
+	bool tx_filled;
 
 	struct gpio_callback cts_cb;
 
@@ -917,15 +919,44 @@ static void parent_isr_direct(const struct device *uart, const struct device *de
 static void parent_isr(const struct device *uart, void *user_data)
 {
 	const struct device *dev = user_data;
+	struct sw_rts_cts_data *data = dev->data;
 
 	if (rx_direct(dev)) {
 		parent_isr_direct(uart, dev);
 		return;
 	}
 
+	/*
+	 * Serve the parent until it reports nothing pending. A parent may report
+	 * one source per status latch (the 16550 IIR does) and interrupt on an
+	 * edge, so a source left pending here would never interrupt again. The
+	 * status is latched once per pass: latching acknowledges some sources.
+	 */
+	K_SPINLOCK(&data->lock) {
+		data->tx_filled = false;
+	}
 	uart_irq_update(uart);
-	rx_drain(dev);
-	consumer_dispatch(dev, false);
+	do {
+		bool cts_off = false;
+
+		rx_drain(dev);
+		consumer_dispatch(dev, false);
+
+		K_SPINLOCK(&data->lock) {
+			cts_off = data->tx_irq_en && !cts_allows_tx(dev);
+			data->tx_filled = false;
+		}
+		if (cts_off) {
+			/*
+			 * The consumer no longer sees TX ready: mask the parent's TX
+			 * interrupt now rather than when cts_changed() runs, which
+			 * may not preempt this handler.
+			 */
+			tx_irq_sync(dev);
+		}
+
+		uart_irq_update(uart);
+	} while (uart_irq_is_pending(uart) > 0);
 }
 
 static void kick_handler(struct k_work *work)
@@ -1251,6 +1282,7 @@ static int sw_rts_cts_fifo_fill(const struct device *dev, const uint8_t *tx_data
 {
 	const struct sw_rts_cts_config *cfg = dev->config;
 	struct sw_rts_cts_data *data = dev->data;
+	int ret;
 
 	if (!mode_claim(dev, MODE_IRQ)) {
 		return -ENOTSUP;
@@ -1266,7 +1298,16 @@ static int sw_rts_cts_fifo_fill(const struct device *dev, const uint8_t *tx_data
 		return 0;
 	}
 
-	return uart_fifo_fill(cfg->uart, tx_data, size);
+	ret = uart_fifo_fill(cfg->uart, tx_data, size);
+
+	if (ret > 0 && !rx_direct(dev)) {
+		/* The parent's latched status no longer shows its FIFO's space */
+		K_SPINLOCK(&data->lock) {
+			data->tx_filled = true;
+		}
+	}
+
+	return ret;
 }
 
 static int sw_rts_cts_fifo_read(const struct device *dev, uint8_t *rx_data, const int size)
@@ -1347,6 +1388,16 @@ static int sw_rts_cts_irq_tx_ready(const struct device *dev)
 	const struct sw_rts_cts_data *data = dev->data;
 
 	if (mode_get(dev) != MODE_IRQ || !data->tx_irq_en || data->in_kick || !cts_allows_tx(dev)) {
+		return 0;
+	}
+
+	if (!rx_direct(dev) && data->tx_filled) {
+		/*
+		 * Buffered: the consumer's uart_irq_update() does not latch the
+		 * parent's status again, so after a fill it would still report the
+		 * space seen before. parent_isr() latches it again once the
+		 * callback returns.
+		 */
 		return 0;
 	}
 
