@@ -1,0 +1,11 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Test UART that calls its interrupt callback synchronously from
+  uart_irq_tx_enable(), as PL011 does for its transition-triggered TX
+  interrupt.
+
+compatible: "vnd,uart-sync-irq"
+
+include: uart-controller.yaml
