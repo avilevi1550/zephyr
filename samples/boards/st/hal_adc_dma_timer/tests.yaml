@@ -1,0 +1,19 @@
+sample:
+  description: STM32Cube HAL timer-triggered ADC sampling into circular DMA
+  name: stm32_hal_adc_dma_timer
+common:
+  platform_allow:
+    - nucleo_c071rb
+  integration_platforms:
+    - nucleo_c071rb
+tests:
+  sample.boards.stm32.hal_adc_dma_timer:
+    harness: console
+    harness_config:
+      type: one_line
+      regex:
+        - "HAL ADC TEST PASS"
+  sample.boards.stm32.hal_adc_dma_timer.free_running:
+    build_only: true
+    extra_configs:
+      - CONFIG_APP_ADC_FREE_RUNNING=y

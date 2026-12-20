@@ -1,0 +1,31 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * ADC1, DMA1/DMAMUX1 and TIM3 are driven directly through STM32Cube HAL:
+ * keep the Zephyr drivers (and the sensors built on ADC1) off them.
+ */
+
+&adc1_common {
+	status = "disabled";
+};
+
+&adc1 {
+	status = "disabled";
+};
+
+&vref {
+	status = "disabled";
+};
+
+&die_temp {
+	status = "disabled";
+};
+
+&dma1 {
+	status = "disabled";
+};
+
+&dmamux1 {
+	status = "disabled";
+};

@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+config APP_STM32_HAL
+	bool
+	default y
+	select USE_STM32_HAL_ADC
+	select USE_STM32_HAL_ADC_EX
+	select USE_STM32_HAL_DMA
+	select USE_STM32_HAL_TIM
+	select USE_STM32_HAL_TIM_EX
+	help
+	  Build the STM32Cube HAL ADC, DMA and TIM modules used by the
+	  application.
+
+config APP_ADC_FREE_RUNNING
+	bool "Software-started free-running ADC conversions"
+	help
+	  Start the ADC by software in continuous conversion mode instead of
+	  triggering one sequence per TIM3 update event. The DMA path is the
+	  same; the self-check does not test the sequence rate.
+
+source "Kconfig.zephyr"
