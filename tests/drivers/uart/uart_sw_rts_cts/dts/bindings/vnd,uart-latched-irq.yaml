@@ -1,0 +1,12 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Test UART modeled on the 16550: uart_irq_update() latches one interrupt
+  source, receive data before transmitter empty, and latching transmitter
+  empty acknowledges it. uart_fifo_fill() does not check the FIFO's space.
+  The interrupt line is edge-triggered.
+
+compatible: "vnd,uart-latched-irq"
+
+include: uart-controller.yaml
