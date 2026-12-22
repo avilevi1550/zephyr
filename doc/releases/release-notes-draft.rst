@@ -93,6 +93,8 @@ Libraries / Subsystems
     Reports and reads and writes its Reports.
   * :c:func:`bt_addr_matches_irk` is now public, so a scanner can check whether a
     resolvable private address was generated from an IRK it holds.
+  * The H:4 driver can recover packet alignment after lost bytes and UART RX errors
+    (:kconfig:option:`CONFIG_BT_H4_RX_RECOVERY`).
   * PACS exposes the audio locations through :c:func:`bt_pacs_get_location` and
     reports changes to a registered :c:struct:`bt_pacs_cb`.
   * :c:func:`bt_l2cap_server_unregister` removes a registered L2CAP server.
