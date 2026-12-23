@@ -171,6 +171,9 @@ static void bt_workq_start(void)
 
 static void init_work(struct k_work *work);
 static void cmd_deadline_expired(struct k_timer *timer);
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+static void cmd_retransmit(struct k_work *work);
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
 #if defined(CONFIG_BT_CONN)
 static void cmd_done_handler(struct k_work *work);
 #endif /* CONFIG_BT_CONN */
@@ -178,6 +181,9 @@ static void cmd_done_handler(struct k_work *work);
 struct bt_dev bt_dev = {
 	.init          = Z_WORK_INITIALIZER(init_work),
 	.cmd_deadline  = Z_TIMER_INITIALIZER(bt_dev.cmd_deadline, cmd_deadline_expired, NULL),
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+	.cmd_retransmit_work = Z_WORK_DELAYABLE_INITIALIZER(cmd_retransmit),
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
 #if defined(CONFIG_BT_CONN)
 	.cmd_done_work = Z_WORK_INITIALIZER(cmd_done_handler),
 #endif /* CONFIG_BT_CONN */
@@ -4864,6 +4870,25 @@ static void hci_event(struct net_buf *buf)
 /* Pass the next queued command to the driver. The caller has taken the
  * command credit.
  */
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+static void cmd_retransmit_schedule(void);
+
+/* Called with cmd_lock held, before the driver gets the command */
+static void cmd_retransmit_start(const struct net_buf *buf)
+{
+	bt_dev.sent_pkt.data = buf->data;
+	bt_dev.sent_pkt.len = buf->len;
+	bt_dev.sent_pkt.retransmissions = 0U;
+
+	cmd_retransmit_schedule();
+}
+#else
+static void cmd_retransmit_start(const struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+}
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
+
 static bool hci_core_send_cmd(void)
 {
 	k_spinlock_key_t key;
@@ -4910,6 +4935,7 @@ static bool hci_core_send_cmd(void)
 	 */
 	bt_dev.sent_cmd = net_buf_ref(buf);
 	cmd_deadline_restart();
+	cmd_retransmit_start(buf);
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
@@ -7188,6 +7214,143 @@ static int bt_tx_processor_init(void)
  * initializations competing for CPU time to complete first.
  */
 SYS_INIT(bt_tx_processor_init, POST_KERNEL, 999);
+
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+/* Whether the outcome is the same if the controller executes the command twice.
+ * A response that is late rather than lost can complete a later command with the
+ * same opcode, so commands whose return parameters depend on their input, such
+ * as LE Encrypt, are left out as well.
+ */
+static bool cmd_is_repeatable(uint16_t opcode)
+{
+	switch (opcode) {
+	case BT_HCI_OP_RESET:
+	case BT_HCI_OP_SET_EVENT_MASK:
+	case BT_HCI_OP_SET_EVENT_MASK_PAGE_2:
+	case BT_HCI_OP_SET_CTL_TO_HOST_FLOW:
+	case BT_HCI_OP_HOST_BUFFER_SIZE:
+	case BT_HCI_OP_LE_WRITE_LE_HOST_SUPP:
+	case BT_HCI_OP_READ_LOCAL_VERSION_INFO:
+	case BT_HCI_OP_READ_SUPPORTED_COMMANDS:
+	case BT_HCI_OP_READ_LOCAL_FEATURES:
+	case BT_HCI_OP_READ_BUFFER_SIZE:
+	case BT_HCI_OP_READ_BD_ADDR:
+	case BT_HCI_OP_LE_SET_EVENT_MASK:
+	case BT_HCI_OP_LE_READ_BUFFER_SIZE:
+	case BT_HCI_OP_LE_READ_BUFFER_SIZE_V2:
+	case BT_HCI_OP_LE_READ_LOCAL_FEATURES:
+	case BT_HCI_OP_LE_READ_SUPP_STATES:
+	case BT_HCI_OP_LE_READ_FAL_SIZE:
+	case BT_HCI_OP_LE_READ_RL_SIZE:
+	case BT_HCI_OP_LE_READ_MAX_DATA_LEN:
+	case BT_HCI_OP_LE_READ_MAX_ADV_DATA_LEN:
+	case BT_HCI_OP_LE_READ_NUM_ADV_SETS:
+	case BT_HCI_OP_LE_WRITE_DEFAULT_DATA_LEN:
+	case BT_HCI_OP_LE_SET_DEFAULT_PHY:
+	case BT_HCI_OP_LE_SET_RPA_TIMEOUT:
+	case BT_HCI_OP_LE_SET_RANDOM_ADDRESS:
+	case BT_HCI_OP_LE_SET_ADV_PARAM:
+	case BT_HCI_OP_LE_SET_ADV_DATA:
+	case BT_HCI_OP_LE_SET_SCAN_RSP_DATA:
+	case BT_HCI_OP_LE_SET_SCAN_PARAM:
+	case BT_HCI_OP_LE_SET_SCAN_ENABLE:
+	case BT_HCI_OP_LE_RAND:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Copy the outstanding command to buf if it is to be sent again. Returns false
+ * if there is none, or if it is not to be sent again at all.
+ */
+static bool cmd_retransmit_prepare(struct net_buf *buf)
+{
+	k_spinlock_key_t key;
+	struct net_buf *sent;
+	bool pending;
+
+	/* A response takes the command with the lock held before it overwrites
+	 * the buffer.
+	 */
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	sent = bt_dev.sent_cmd;
+	pending = sent != NULL && cmd_admission_open() && cmd_is_repeatable(cmd(sent)->opcode) &&
+		  bt_dev.sent_pkt.retransmissions < CONFIG_BT_HCI_CMD_RETRANSMIT_COUNT;
+
+	if (pending) {
+		/* The outstanding command and a synchronous sender have a
+		 * reference each. The driver has another one until it has sent
+		 * the command.
+		 */
+		const uint8_t refs = (cmd(sent)->sync != NULL) ? 2U : 1U;
+
+		bt_dev.sent_pkt.retransmissions++;
+
+		if (sent->ref == refs) {
+			(void)net_buf_add_mem(buf, bt_dev.sent_pkt.data, bt_dev.sent_pkt.len);
+		}
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	return pending;
+}
+
+/* Runs in the TX processor's work queue, like everything that sends commands,
+ * so the outstanding command can complete meanwhile but not be replaced.
+ */
+static void cmd_retransmit(struct k_work *work)
+{
+	/* A copy is sent, as a late response is written to the command buffer,
+	 * possibly while the driver is still sending.
+	 */
+	NET_BUF_POOL_FIXED_DEFINE(retransmit_pool, 1, CMD_BUF_SIZE, 0, NULL);
+	struct net_buf *buf;
+	int err;
+
+	ARG_UNUSED(work);
+
+	/* Keeps the transport from being closed during the send */
+	bt_dev_lock();
+
+	buf = net_buf_alloc(&retransmit_pool, K_NO_WAIT);
+	if (buf == NULL) {
+		/* The driver has not sent the previous copy yet */
+		cmd_retransmit_schedule();
+		goto unlock;
+	}
+
+	if (cmd_retransmit_prepare(buf)) {
+		cmd_retransmit_schedule();
+	}
+
+	if (buf->len == 0U) {
+		net_buf_unref(buf);
+		goto unlock;
+	}
+
+	LOG_WRN("No response to command 0x%04x, sending it again", sys_get_le16(&buf->data[1]));
+
+	err = bt_send(buf);
+	if (err != 0) {
+		LOG_ERR("Unable to send to driver (err %d)", err);
+		net_buf_unref(buf);
+	}
+
+unlock:
+	bt_dev_unlock();
+}
+
+static void cmd_retransmit_schedule(void)
+{
+	const k_ticks_t interval = HCI_CMD_TIMEOUT.ticks / (CONFIG_BT_HCI_CMD_RETRANSMIT_COUNT + 1);
+
+	(void)k_work_reschedule_for_queue(&bt_tx_processor_workq, &bt_dev.cmd_retransmit_work,
+					  K_TICKS(interval));
+}
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
 
 /**
  * This function shall not be called before init level APPLICATION.

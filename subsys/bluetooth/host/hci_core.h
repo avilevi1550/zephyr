@@ -543,6 +543,21 @@ struct bt_dev {
 	 */
 	bool			cmd_allowed;
 
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+	/* The packet in sent_cmd as handed to the driver, which consumes the
+	 * data of the buffer while it sends it, and how often it has been sent
+	 * again. Protected by cmd_lock.
+	 */
+	struct {
+		const uint8_t	*data;
+		size_t		len;
+		uint8_t		retransmissions;
+	} sent_pkt;
+
+	/* Sends sent_cmd again if it is still waiting for a response */
+	struct k_work_delayable	cmd_retransmit_work;
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
+
 #if defined(CONFIG_BT_CONN)
 	/* cmd_op_queue holds the asynchronous commands that wait for a
 	 * command buffer, and cmd_done_list those whose completion callback

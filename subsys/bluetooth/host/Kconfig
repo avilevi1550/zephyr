@@ -1325,6 +1325,28 @@ config BT_HCI_VS_EVT_USER
 	  Enable registering a callback for delegating to the user the handling of
 	  VS events that are not known to the stack
 
+config BT_HCI_CMD_RETRANSMIT
+	bool "Retransmit HCI commands that get no response"
+	depends on BT_H4_RX_RECOVERY
+	help
+	  Send an HCI command again if its response does not arrive, instead of
+	  only waiting for the command timeout. The attempts are spread evenly over
+	  that timeout, which stays the same.
+
+	  The controller executes a command twice if only its response was lost,
+	  so only commands for which that is harmless are sent again. A lost
+	  response to any other command, such as one that creates a connection,
+	  still ends in the command timeout.
+
+	  HCI has no sequence numbers: if a response is late rather than lost, the
+	  second one can complete a later command with the same opcode.
+
+config BT_HCI_CMD_RETRANSMIT_COUNT
+	int "Maximum number of HCI command retransmissions"
+	depends on BT_HCI_CMD_RETRANSMIT
+	default 3
+	range 1 4
+
 config BT_BUF_SYNC_EVT_POOL_COUNT
 	int "Num of Sync event buffer pool count"
 	range 1 $(UINT8_MAX)
