@@ -80,6 +80,12 @@ struct h4_data {
 		uint8_t         hdr_len;
 
 		uint8_t         type;
+#if defined(CONFIG_BT_H4_RX_RECOVERY)
+		/* Drop all input until the line has been idle */
+		bool            flushing;
+		/* Uptime in ticks when received data was last handled */
+		int64_t         last_rx;
+#endif
 #if defined(CONFIG_BT_H4_STARTUP_SYNC)
 		bool            syncing;
 		bool            reset_written;
@@ -120,6 +126,29 @@ struct h4_config {
 #endif
 };
 
+#if defined(CONFIG_BT_H4_RX_RECOVERY)
+static void rx_flush_set(struct h4_data *h4, bool flushing)
+{
+	h4->rx.flushing = flushing;
+}
+
+static void rx_activity(struct h4_data *h4)
+{
+	h4->rx.last_rx = k_uptime_ticks();
+}
+#else
+static void rx_flush_set(struct h4_data *h4, bool flushing)
+{
+	ARG_UNUSED(h4);
+	ARG_UNUSED(flushing);
+}
+
+static void rx_activity(struct h4_data *h4)
+{
+	ARG_UNUSED(h4);
+}
+#endif
+
 static inline void h4_get_type(const struct device *dev)
 {
 	const struct h4_config *cfg = dev->config;
@@ -151,6 +180,7 @@ static inline void h4_get_type(const struct device *dev)
 	default:
 		LOG_ERR("Unknown H:4 type 0x%02x", h4->rx.type);
 		h4->rx.type = BT_HCI_H4_NONE;
+		rx_flush_set(h4, true);
 	}
 }
 
@@ -395,6 +425,8 @@ static void rx_thread(void *p1, void *p2, void *p3)
 				rx_complete(h4);
 			}
 
+			/* The wait for a buffer is not a gap in the packet */
+			rx_activity(h4);
 			(void)atomic_clear(&h4->rx.deferred);
 			uart_irq_rx_enable(cfg->uart);
 		}
@@ -513,6 +545,11 @@ static void startup_sync_init(struct h4_data *h4, const struct h4_config *cfg)
 	h4->rx.sync_len = 0U;
 }
 
+static __maybe_unused bool startup_syncing(const struct h4_data *h4)
+{
+	return h4->rx.syncing;
+}
+
 static bool startup_sync_waiting_for_tx(const struct h4_data *h4)
 {
 	return h4->rx.syncing && !h4->rx.reset_written;
@@ -593,6 +630,13 @@ static void startup_sync_init(struct h4_data *h4, const struct h4_config *cfg)
 	ARG_UNUSED(cfg);
 }
 
+static __maybe_unused bool startup_syncing(const struct h4_data *h4)
+{
+	ARG_UNUSED(h4);
+
+	return false;
+}
+
 static bool startup_sync_waiting_for_tx(const struct h4_data *h4)
 {
 	ARG_UNUSED(h4);
@@ -611,6 +655,62 @@ static void startup_sync_tx_done(struct h4_data *h4)
 }
 
 static bool startup_sync_rx(struct h4_data *h4, const struct device *uart)
+{
+	ARG_UNUSED(h4);
+	ARG_UNUSED(uart);
+
+	return false;
+}
+#endif
+
+#if defined(CONFIG_BT_H4_RX_RECOVERY)
+/* H:4 has no checksum or start marker, so after a lost or corrupted byte only a
+ * gap on the line tells where a packet starts. The gap is measured when the next
+ * data arrives, which keeps the RX state with the ISR and needs no timer.
+ *
+ * Returns true if the received data was dropped.
+ */
+static bool rx_recovery(struct h4_data *h4, const struct device *uart)
+{
+	int64_t gap = k_uptime_ticks() - h4->rx.last_rx;
+	int uart_err;
+
+	rx_activity(h4);
+
+	/* Negative if the UART driver does not report errors */
+	uart_err = uart_err_check(uart);
+
+	/* Startup sync finds the Reset response in any input */
+	if (startup_syncing(h4)) {
+		return false;
+	}
+
+	if (uart_err > 0) {
+		LOG_WRN("UART RX error 0x%x, flushing", uart_err);
+		reset_rx(h4);
+		h4->rx.discard = 0U;
+		rx_flush_set(h4, true);
+	} else if (h4->rx.flushing) {
+		if (gap > k_ms_to_ticks_ceil64(CONFIG_BT_H4_RX_FLUSH_IDLE_MS)) {
+			rx_flush_set(h4, false);
+		}
+	} else if ((h4->rx.type != BT_HCI_H4_NONE || h4->rx.discard > 0U) &&
+		   gap > k_ms_to_ticks_ceil64(CONFIG_BT_H4_RX_TIMEOUT_MS)) {
+		LOG_WRN("Dropping incomplete packet, type 0x%02x", h4->rx.type);
+		reset_rx(h4);
+		h4->rx.discard = 0U;
+	}
+
+	if (!h4->rx.flushing) {
+		return false;
+	}
+
+	(void)h4_discard(uart, SIZE_MAX);
+
+	return true;
+}
+#else
+static bool rx_recovery(struct h4_data *h4, const struct device *uart)
 {
 	ARG_UNUSED(h4);
 	ARG_UNUSED(uart);
@@ -681,6 +781,10 @@ static inline void process_rx(const struct device *dev)
 	LOG_DBG("remaining %u discard %u have_hdr %u rx.buf %p len %u",
 		h4->rx.remaining, h4->rx.discard, h4->rx.have_hdr, h4->rx.buf,
 		h4->rx.buf ? h4->rx.buf->len : 0);
+
+	if (rx_recovery(h4, cfg->uart)) {
+		return;
+	}
 
 	if (startup_sync_rx(h4, cfg->uart)) {
 		return;
@@ -798,6 +902,7 @@ static int h4_stop(const struct device *dev)
 
 	reset_rx(h4);
 	h4->rx.discard = 0U;
+	rx_flush_set(h4, false);
 	(void)atomic_clear(&h4->rx.deferred);
 	(void)atomic_clear(&h4->rx.stopping);
 	net_buf_fifo_purge(&h4->rx.fifo);

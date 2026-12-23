@@ -38,6 +38,43 @@ config BT_H4_STARTUP_SYNC
 	  accepts HCI Reset, so startup sync is disabled when BT_WAIT_NOP or
 	  vendor open or setup hooks can require traffic before Reset.
 
+config BT_H4_RX_RECOVERY
+	bool "Recover H:4 packet alignment after RX errors"
+	depends on BT_H4
+	help
+	  H:4 has no error detection, so after a lost byte the driver takes the
+	  start of the next packet for the rest of the current one. With this
+	  option it drops a packet that stops arriving part way, and after an
+	  unknown packet type or an RX error reported by the UART driver it drops
+	  all input until the line is idle.
+
+	  Dropped packets are lost to the Host, including events that return
+	  ACL buffers or report a connection.
+
+if BT_H4_RX_RECOVERY
+
+config BT_H4_RX_TIMEOUT_MS
+	int "Longest gap within an H:4 packet, in milliseconds"
+	default 100
+	range 1 1000
+	help
+	  An incomplete packet is dropped if the next byte arrives later than
+	  this. It has to exceed any pause that the controller makes within a
+	  packet and the longest time that the UART interrupt can be delayed,
+	  for example by a flash erase.
+
+config BT_H4_RX_FLUSH_IDLE_MS
+	int "Gap that ends an RX flush, in milliseconds"
+	default 5
+	range 1 1000
+	help
+	  While dropping input, the driver takes the first byte that arrives
+	  after a gap longer than this for the start of a packet. Input that
+	  never pauses that long is dropped indefinitely. The system tick limits
+	  the resolution.
+
+endif # BT_H4_RX_RECOVERY
+
 config BT_H5
 	bool "H:5 UART [EXPERIMENTAL]"
 	select BT_UART

@@ -170,9 +170,23 @@ static void bt_workq_start(void)
 }
 
 static void init_work(struct k_work *work);
+static void cmd_deadline_expired(struct k_timer *timer);
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+static void cmd_retransmit(struct k_work *work);
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
+#if defined(CONFIG_BT_CONN)
+static void cmd_done_handler(struct k_work *work);
+#endif /* CONFIG_BT_CONN */
 
 struct bt_dev bt_dev = {
 	.init          = Z_WORK_INITIALIZER(init_work),
+	.cmd_deadline  = Z_TIMER_INITIALIZER(bt_dev.cmd_deadline, cmd_deadline_expired, NULL),
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+	.cmd_retransmit_work = Z_WORK_DELAYABLE_INITIALIZER(cmd_retransmit),
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
+#if defined(CONFIG_BT_CONN)
+	.cmd_done_work = Z_WORK_INITIALIZER(cmd_done_handler),
+#endif /* CONFIG_BT_CONN */
 #if defined(CONFIG_BT_PRIVACY)
 	.rpa_timeout   = CONFIG_BT_RPA_TIMEOUT,
 	.rpa_update_timeout = CONFIG_BT_RPA_TIMEOUT,
@@ -280,32 +294,16 @@ void bt_hci_cmd_state_set_init(struct net_buf *buf,
 	cmd(buf)->state = state;
 }
 
-/* The command deadline. HCI matches a response to its command by position, so
- * a command that gets no response, or a command queue that the controller no
- * longer lets advance, cannot be skipped. When the deadline expires,
+/* The command deadline (bt_dev.cmd_deadline). HCI matches a response to its
+ * command by position, so a command that gets no response, or a command
+ * queue that the controller no longer lets advance, cannot be skipped. When
+ * the deadline expires,
  * cmd_deadline_expired() fails the waiting commands and, unless no command
  * was sent, gives up on the controller. The timer runs while
  * the command path has work, is restarted whenever that work makes progress,
  * and expires in interrupt context, as the threads that could otherwise
  * handle the expiry may be the ones that wait for commands.
  */
-static void cmd_deadline_expired(struct k_timer *timer);
-static K_TIMER_DEFINE(cmd_deadline, cmd_deadline_expired, NULL);
-
-/* The deadline is running, or it has expired and its handler has not finished
- * yet. The remaining time of the timer cannot tell the second case from a
- * stopped timer, as both read zero, and new work must not restart the
- * deadline in the second case. Protected by cmd_lock.
- */
-static bool cmd_deadline_active;
-
-/* The controller accepts another command: the latest Num_HCI_Command_Packets
- * that it sent, in any Command Complete or Command Status event, was not zero.
- * Before the first such event this is assumed to be true, unless
- * CONFIG_BT_WAIT_NOP makes the Host wait for that event, see bt_enable().
- * Protected by cmd_lock.
- */
-static bool cmd_allowed;
 
 /* Whether there is work for the command path. Called with cmd_lock held. */
 static bool cmd_work_pending(void)
@@ -317,18 +315,31 @@ static bool cmd_work_pending(void)
 	return bt_dev.sent_cmd != NULL || !sys_slist_is_empty(&bt_dev.cmd_tx_queue);
 }
 
+/* Whether the command path waits for the controller: for the response to the
+ * outstanding command, or for a command credit that a queued command needs.
+ * Called with cmd_lock held.
+ */
+static bool cmd_waits_for_controller(void)
+{
+	if (bt_dev.sent_cmd != NULL) {
+		return true;
+	}
+
+	return !sys_slist_is_empty(&bt_dev.cmd_tx_queue) && !bt_dev.cmd_allowed;
+}
+
 /* Called with cmd_lock held, after the command path has made progress. An
  * expiry that is already running is not waited for: cmd_deadline_expired()
  * detects that the deadline has been restarted or stopped, and returns.
  */
 static void cmd_deadline_restart(void)
 {
-	cmd_deadline_active = cmd_work_pending();
+	bt_dev.cmd_deadline_active = cmd_work_pending();
 
-	if (cmd_deadline_active) {
-		k_timer_start(&cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
+	if (bt_dev.cmd_deadline_active) {
+		k_timer_start(&bt_dev.cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
 	} else {
-		k_timer_stop(&cmd_deadline);
+		k_timer_stop(&bt_dev.cmd_deadline);
 	}
 }
 
@@ -337,9 +348,9 @@ static void cmd_deadline_restart(void)
  */
 static void cmd_deadline_start(void)
 {
-	if (!cmd_deadline_active) {
-		cmd_deadline_active = true;
-		k_timer_start(&cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
+	if (!bt_dev.cmd_deadline_active) {
+		bt_dev.cmd_deadline_active = true;
+		k_timer_start(&bt_dev.cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
 	}
 }
 
@@ -349,17 +360,8 @@ static void cmd_deadline_start(void)
  */
 #define CMD_BUF_SIZE MAX(BT_BUF_EVT_RX_SIZE, BT_BUF_CMD_TX_SIZE)
 #if defined(CONFIG_BT_CONN)
-/* A freed command buffer that is kept for the queued asynchronous commands
- * instead of going back to the pool. Protected by cmd_lock.
- */
-static struct net_buf *cmd_op_buf;
-
 static void hci_cmd_pool_destroy(struct net_buf *buf)
 {
-	/* The last buffer freed while operations were waiting was kept for
-	 * them, so the next one goes back to the pool. Protected by cmd_lock.
-	 */
-	static bool cmd_op_buf_was_kept;
 	k_spinlock_key_t key;
 	bool kept = false;
 
@@ -369,26 +371,27 @@ static void hci_cmd_pool_destroy(struct net_buf *buf)
 	 * starve the operations, which never block on the pool. Every other
 	 * buffer still goes back to the pool, or a steady stream of
 	 * operations would starve those threads. The buffer is reinitialized
-	 * before it is stored in cmd_op_buf, where others can find it.
+	 * before it is stored in bt_dev.cmd_op_buf, where others can find it.
 	 */
 	key = k_spin_lock(&bt_dev.cmd_lock);
 	if (!sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
-		if (cmd_op_buf == NULL && !cmd_op_buf_was_kept) {
-			cmd_op_buf = net_buf_reuse(&buf);
+		if (bt_dev.cmd_op_buf == NULL && !bt_dev.cmd_op_buf_was_kept) {
+			bt_dev.cmd_op_buf = net_buf_reuse(&buf);
 			kept = true;
 		}
 
-		cmd_op_buf_was_kept = kept;
+		bt_dev.cmd_op_buf_was_kept = kept;
 
 		/* Progress for the operations that wait for a buffer,
-		 * unless a command has been sent and everything waits for
-		 * the controller to respond.
+		 * unless the command path waits for the controller: the
+		 * deadline then measures the controller, and a freed buffer
+		 * brings neither its response nor its command credit.
 		 */
-		if (bt_dev.sent_cmd == NULL) {
+		if (!cmd_waits_for_controller()) {
 			cmd_deadline_restart();
 		}
 	} else {
-		cmd_op_buf_was_kept = false;
+		bt_dev.cmd_op_buf_was_kept = false;
 	}
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
@@ -675,13 +678,6 @@ static void cmd_done_handler(struct k_work *work)
 	}
 }
 
-/* The callbacks run from a single work item of the command engine rather
- * than from a work item in each operation, because the kernel still accesses
- * a work item after its handler has returned, and by then the operation may
- * have been released.
- */
-static K_WORK_DEFINE(cmd_done_work, cmd_done_handler);
-
 /* Hand an operation back to its caller with its result. This only resolves a
  * future or submits work, because it runs wherever a command completes: in
  * the context of the driver, of the command deadline or of bt_disable(). The
@@ -707,7 +703,7 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 		/* The work item is never canceled, and the Bluetooth
 		 * workqueue is running and never drained.
 		 */
-		err = bt_work_submit(&cmd_done_work);
+		err = bt_work_submit(&bt_dev.cmd_done_work);
 		__ASSERT(err >= 0, "Completion work not submitted (err %d)", err);
 
 		return;
@@ -829,7 +825,7 @@ static struct net_buf *cmd_sent_take(struct net_buf *buf)
 		 * controller still accepts commands if it did when the
 		 * command was sent.
 		 */
-		has_credit = cmd_allowed;
+		has_credit = bt_dev.cmd_allowed;
 		cmd_deadline_restart();
 	} else {
 		sent = NULL;
@@ -860,14 +856,19 @@ static struct net_buf *cmd_sent_take(struct net_buf *buf)
 static void cmd_credit_update(uint8_t ncmd)
 {
 	k_spinlock_key_t key;
+	bool was_waiting;
 	bool has_credit;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
 
-	cmd_allowed = (ncmd > 0U);
-	has_credit = cmd_allowed && bt_dev.sent_cmd == NULL;
-	if (has_credit) {
-		/* Progress for a queue that was waiting for the credit */
+	was_waiting = cmd_waits_for_controller();
+	bt_dev.cmd_allowed = (ncmd > 0U);
+	has_credit = bt_dev.cmd_allowed && bt_dev.sent_cmd == NULL;
+	if (was_waiting && !cmd_waits_for_controller()) {
+		/* Progress for a queued command that was waiting for the
+		 * credit. A credit that the Host already had, or that no
+		 * queued command was waiting for, is not.
+		 */
 		cmd_deadline_restart();
 	}
 
@@ -912,24 +913,8 @@ static bool cmd_admission_open(void)
 /* The command queue is a plain list protected by a spinlock: nothing ever
  * waits on it, and the lock lets a sender check that the transport is open and
  * queue its command atomically.
- */
-static struct net_buf *cmd_tx_queue_peek(void)
-{
-	k_spinlock_key_t key;
-	sys_snode_t *node;
-
-	key = k_spin_lock(&bt_dev.cmd_lock);
-	node = sys_slist_peek_head(&bt_dev.cmd_tx_queue);
-	k_spin_unlock(&bt_dev.cmd_lock, key);
-
-	if (node == NULL) {
-		return NULL;
-	}
-
-	return CONTAINER_OF(node, struct net_buf, node);
-}
-
-/* Queue a command, unless the transport has been closed. bt_disable()
+ *
+ * Queue a command, unless the transport has been closed. bt_disable()
  * clears BT_DEV_OPEN before it purges the queue, and the purge takes the same
  * lock, so a command is either refused here or found by the purge, which
  * completes it like any other queued command. The same applies to the purge
@@ -1033,8 +1018,8 @@ static struct net_buf *cmd_ops_purge_take(sys_slist_t *queue, sys_slist_t *buffe
 	cmd_ops_take_buffered(queue, buffered);
 	cmd_ops_take(ops);
 
-	kept = cmd_op_buf;
-	cmd_op_buf = NULL;
+	kept = bt_dev.cmd_op_buf;
+	bt_dev.cmd_op_buf = NULL;
 
 	return kept;
 }
@@ -1129,11 +1114,6 @@ static void hci_cmd_queue_purge(int err)
 	}
 
 	cmd_ops_purge_complete(&buffered, &ops, err);
-
-	/* A sender in the system workqueue may be waiting for the credit for a
-	 * command that has now been dropped.
-	 */
-	k_sem_give(&bt_dev.ncmd_sem);
 }
 
 /* Complete the command that was on its way to the controller when the HCI
@@ -1176,12 +1156,12 @@ static void cmd_deadline_expired(struct k_timer *timer)
 	}
 
 	if (!cmd_work_pending()) {
-		cmd_deadline_active = false;
+		bt_dev.cmd_deadline_active = false;
 		k_spin_unlock(&bt_dev.cmd_lock, key);
 		return;
 	}
 
-	if (bt_dev.sent_cmd == NULL && (sys_slist_is_empty(&bt_dev.cmd_tx_queue) || cmd_allowed)) {
+	if (!cmd_waits_for_controller()) {
 		/* The controller is not the cause: no command is
 		 * outstanding, and none is waiting for a credit. What remains
 		 * are operations that got no command buffer, because senders
@@ -1305,8 +1285,8 @@ static struct net_buf *cmd_op_buf_take(void)
 	struct net_buf *buf;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
-	buf = cmd_op_buf;
-	cmd_op_buf = NULL;
+	buf = bt_dev.cmd_op_buf;
+	bt_dev.cmd_op_buf = NULL;
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
 	if (buf != NULL) {
@@ -1365,8 +1345,8 @@ static void cmd_ops_dispatch(void)
 		 * that buffer goes back to the pool.
 		 */
 		if (sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
-			spare = cmd_op_buf;
-			cmd_op_buf = NULL;
+			spare = bt_dev.cmd_op_buf;
+			bt_dev.cmd_op_buf = NULL;
 		}
 
 		k_spin_unlock(&bt_dev.cmd_lock, key);
@@ -1547,8 +1527,8 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 	 * operations goes back to the pool.
 	 */
 	if (sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
-		buf = cmd_op_buf;
-		cmd_op_buf = NULL;
+		buf = bt_dev.cmd_op_buf;
+		bt_dev.cmd_op_buf = NULL;
 	}
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
@@ -1575,8 +1555,6 @@ static void cmd_ops_dispatch(void)
 {
 }
 #endif /* CONFIG_BT_CONN */
-
-static bool process_pending_cmd(k_timeout_t timeout);
 
 /* A command timed out while Bluetooth is being enabled, and the Controller
  * has not sent anything since the transport was opened: it is missing,
@@ -1722,43 +1700,6 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 		return err;
 	}
 
-	/* TODO: disallow sending sync commands from syswq altogether */
-
-	/* If the commands are processed in the syswq and we are on the
-	 * syswq, then we cannot suspend and wait. We have to send the
-	 * command from the current context.
-	 */
-	if (!IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD) &&
-	    k_current_get() == k_sys_work_q.thread_id) {
-		/* drain the command queue until we get to send the command of interest,
-		 * or a purge completes it instead.
-		 */
-		struct net_buf *cmd = NULL;
-		bool sent;
-
-		do {
-			cmd = cmd_tx_queue_peek();
-			LOG_DBG("process cmd %p want %p", cmd, buf);
-
-			/* Wait for the controller to accept the next command.
-			 * If it never does, the command deadline ends the wait.
-			 * The credit only wakes this thread up: a response may
-			 * have set the allowed count to zero again while the
-			 * command is still queued.
-			 */
-			sent = process_pending_cmd(K_FOREVER);
-
-			if (!cmd_admission_open()) {
-				/* The transport was closed, or the Host gave up on
-				 * the controller, while draining. The purge of the
-				 * queue has completed this command with an error,
-				 * so there is nothing left to send.
-				 */
-				break;
-			}
-		} while (cmd != NULL && (buf != cmd || !sent) && k_sem_count_get(&sync_sem) == 0U);
-	}
-
 	/* Now that we have sent the command, suspend until the LL replies.
 	 * There is no timeout here: the command deadline completes a command
 	 * that gets no response. The wait cannot fail, because nothing resets
@@ -1830,29 +1771,6 @@ int bt_hci_cmd_op_wait(struct bt_hci_cmd_op *op)
 	if (op->kind != CMD_OP_KIND_FUTURE) {
 		__ASSERT_NO_MSG(false);
 		return -EINVAL;
-	}
-
-	if (!IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD) &&
-	    k_current_get() == k_sys_work_q.thread_id) {
-		/* The TX processor runs in this thread, so its command
-		 * processing is done from here until the operation has been
-		 * handed back. Nothing wakes this thread up when a command
-		 * buffer is freed or a command credit is given, so it polls
-		 * with short waits of one millisecond. A wait that times out
-		 * is the normal case: the loop then checks the future again.
-		 */
-		while (bt_future_wait(fut, K_NO_WAIT) != 0) {
-			bool sent;
-
-			bt_dev_lock();
-			cmd_ops_dispatch();
-			sent = process_pending_cmd(K_NO_WAIT);
-			bt_dev_unlock();
-
-			if (!sent) {
-				(void)bt_future_wait(fut, K_MSEC(1));
-			}
-		}
 	}
 
 	/* Every operation is eventually handed back, and nothing resets its
@@ -4952,6 +4870,25 @@ static void hci_event(struct net_buf *buf)
 /* Pass the next queued command to the driver. The caller has taken the
  * command credit.
  */
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+static void cmd_retransmit_schedule(void);
+
+/* Called with cmd_lock held, before the driver gets the command */
+static void cmd_retransmit_start(const struct net_buf *buf)
+{
+	bt_dev.sent_pkt.data = buf->data;
+	bt_dev.sent_pkt.len = buf->len;
+	bt_dev.sent_pkt.retransmissions = 0U;
+
+	cmd_retransmit_schedule();
+}
+#else
+static void cmd_retransmit_start(const struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+}
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
+
 static bool hci_core_send_cmd(void)
 {
 	k_spinlock_key_t key;
@@ -4975,7 +4912,7 @@ static bool hci_core_send_cmd(void)
 	/* The credit only wakes the sender up: a response may have set the
 	 * allowed count to zero again since the credit was given.
 	 */
-	if (!cmd_allowed) {
+	if (!bt_dev.cmd_allowed) {
 		k_spin_unlock(&bt_dev.cmd_lock, key);
 		return false;
 	}
@@ -4998,6 +4935,7 @@ static bool hci_core_send_cmd(void)
 	 */
 	bt_dev.sent_cmd = net_buf_ref(buf);
 	cmd_deadline_restart();
+	cmd_retransmit_start(buf);
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
@@ -6669,7 +6607,7 @@ int bt_enable(bt_ready_cb_t cb)
 	} else {
 		k_sem_init(&bt_dev.ncmd_sem, 0, 1);
 	}
-	cmd_allowed = !IS_ENABLED(CONFIG_BT_WAIT_NOP);
+	bt_dev.cmd_allowed = !IS_ENABLED(CONFIG_BT_WAIT_NOP);
 	sys_slist_init(&bt_dev.cmd_tx_queue);
 	cmd_ops_init();
 	atomic_clear_bit(bt_dev.flags, BT_DEV_CMD_FAILED);
@@ -7185,7 +7123,7 @@ int bt_configure_data_path(uint8_t dir, uint8_t id, uint8_t vs_config_len,
 }
 
 /* Return `true` if a command was processed/sent */
-static bool process_pending_cmd(k_timeout_t timeout)
+static bool process_pending_cmd(void)
 {
 	if (!cmd_admission_open()) {
 		hci_cmd_queue_purge(-EHOSTDOWN);
@@ -7193,7 +7131,7 @@ static bool process_pending_cmd(k_timeout_t timeout)
 	}
 
 	if (!sys_slist_is_empty(&bt_dev.cmd_tx_queue)) {
-		if (k_sem_take(&bt_dev.ncmd_sem, timeout) == 0) {
+		if (k_sem_take(&bt_dev.ncmd_sem, K_NO_WAIT) == 0) {
 			return hci_core_send_cmd();
 		}
 	}
@@ -7222,14 +7160,11 @@ static void tx_processor(struct k_work *item)
 	bt_dev_lock();
 
 	/* The operations get their buffers with the host lock held, which
-	 * their encoders rely on. This happens here and in
-	 * bt_hci_cmd_op_wait(), but not in a synchronous sender that drains
-	 * the command queue from the system workqueue, as that sender does
-	 * not hold the lock.
+	 * their encoders rely on.
 	 */
 	cmd_ops_dispatch();
 
-	if (process_pending_cmd(K_NO_WAIT)) {
+	if (process_pending_cmd()) {
 		/* If we processed a command, let the scheduler run before
 		 * processing another command (or data).
 		 */
@@ -7251,7 +7186,6 @@ exit:
  */
 static K_WORK_DEFINE(tx_work, tx_processor);
 
-#if defined(CONFIG_BT_TX_PROCESSOR_THREAD)
 static K_KERNEL_STACK_DEFINE(bt_tx_processor_stack, CONFIG_BT_TX_PROCESSOR_STACK_SIZE);
 
 /**
@@ -7280,7 +7214,143 @@ static int bt_tx_processor_init(void)
  * initializations competing for CPU time to complete first.
  */
 SYS_INIT(bt_tx_processor_init, POST_KERNEL, 999);
-#endif /* CONFIG_BT_TX_PROCESSOR_THREAD */
+
+#if defined(CONFIG_BT_HCI_CMD_RETRANSMIT)
+/* Whether the outcome is the same if the controller executes the command twice.
+ * A response that is late rather than lost can complete a later command with the
+ * same opcode, so commands whose return parameters depend on their input, such
+ * as LE Encrypt, are left out as well.
+ */
+static bool cmd_is_repeatable(uint16_t opcode)
+{
+	switch (opcode) {
+	case BT_HCI_OP_RESET:
+	case BT_HCI_OP_SET_EVENT_MASK:
+	case BT_HCI_OP_SET_EVENT_MASK_PAGE_2:
+	case BT_HCI_OP_SET_CTL_TO_HOST_FLOW:
+	case BT_HCI_OP_HOST_BUFFER_SIZE:
+	case BT_HCI_OP_LE_WRITE_LE_HOST_SUPP:
+	case BT_HCI_OP_READ_LOCAL_VERSION_INFO:
+	case BT_HCI_OP_READ_SUPPORTED_COMMANDS:
+	case BT_HCI_OP_READ_LOCAL_FEATURES:
+	case BT_HCI_OP_READ_BUFFER_SIZE:
+	case BT_HCI_OP_READ_BD_ADDR:
+	case BT_HCI_OP_LE_SET_EVENT_MASK:
+	case BT_HCI_OP_LE_READ_BUFFER_SIZE:
+	case BT_HCI_OP_LE_READ_BUFFER_SIZE_V2:
+	case BT_HCI_OP_LE_READ_LOCAL_FEATURES:
+	case BT_HCI_OP_LE_READ_SUPP_STATES:
+	case BT_HCI_OP_LE_READ_FAL_SIZE:
+	case BT_HCI_OP_LE_READ_RL_SIZE:
+	case BT_HCI_OP_LE_READ_MAX_DATA_LEN:
+	case BT_HCI_OP_LE_READ_MAX_ADV_DATA_LEN:
+	case BT_HCI_OP_LE_READ_NUM_ADV_SETS:
+	case BT_HCI_OP_LE_WRITE_DEFAULT_DATA_LEN:
+	case BT_HCI_OP_LE_SET_DEFAULT_PHY:
+	case BT_HCI_OP_LE_SET_RPA_TIMEOUT:
+	case BT_HCI_OP_LE_SET_RANDOM_ADDRESS:
+	case BT_HCI_OP_LE_SET_ADV_PARAM:
+	case BT_HCI_OP_LE_SET_ADV_DATA:
+	case BT_HCI_OP_LE_SET_SCAN_RSP_DATA:
+	case BT_HCI_OP_LE_SET_SCAN_PARAM:
+	case BT_HCI_OP_LE_SET_SCAN_ENABLE:
+	case BT_HCI_OP_LE_RAND:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Copy the outstanding command to buf if it is to be sent again. Returns false
+ * if there is none, or if it is not to be sent again at all.
+ */
+static bool cmd_retransmit_prepare(struct net_buf *buf)
+{
+	k_spinlock_key_t key;
+	struct net_buf *sent;
+	bool pending;
+
+	/* A response takes the command with the lock held before it overwrites
+	 * the buffer.
+	 */
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	sent = bt_dev.sent_cmd;
+	pending = sent != NULL && cmd_admission_open() && cmd_is_repeatable(cmd(sent)->opcode) &&
+		  bt_dev.sent_pkt.retransmissions < CONFIG_BT_HCI_CMD_RETRANSMIT_COUNT;
+
+	if (pending) {
+		/* The outstanding command and a synchronous sender have a
+		 * reference each. The driver has another one until it has sent
+		 * the command.
+		 */
+		const uint8_t refs = (cmd(sent)->sync != NULL) ? 2U : 1U;
+
+		bt_dev.sent_pkt.retransmissions++;
+
+		if (sent->ref == refs) {
+			(void)net_buf_add_mem(buf, bt_dev.sent_pkt.data, bt_dev.sent_pkt.len);
+		}
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	return pending;
+}
+
+/* Runs in the TX processor's work queue, like everything that sends commands,
+ * so the outstanding command can complete meanwhile but not be replaced.
+ */
+static void cmd_retransmit(struct k_work *work)
+{
+	/* A copy is sent, as a late response is written to the command buffer,
+	 * possibly while the driver is still sending.
+	 */
+	NET_BUF_POOL_FIXED_DEFINE(retransmit_pool, 1, CMD_BUF_SIZE, 0, NULL);
+	struct net_buf *buf;
+	int err;
+
+	ARG_UNUSED(work);
+
+	/* Keeps the transport from being closed during the send */
+	bt_dev_lock();
+
+	buf = net_buf_alloc(&retransmit_pool, K_NO_WAIT);
+	if (buf == NULL) {
+		/* The driver has not sent the previous copy yet */
+		cmd_retransmit_schedule();
+		goto unlock;
+	}
+
+	if (cmd_retransmit_prepare(buf)) {
+		cmd_retransmit_schedule();
+	}
+
+	if (buf->len == 0U) {
+		net_buf_unref(buf);
+		goto unlock;
+	}
+
+	LOG_WRN("No response to command 0x%04x, sending it again", sys_get_le16(&buf->data[1]));
+
+	err = bt_send(buf);
+	if (err != 0) {
+		LOG_ERR("Unable to send to driver (err %d)", err);
+		net_buf_unref(buf);
+	}
+
+unlock:
+	bt_dev_unlock();
+}
+
+static void cmd_retransmit_schedule(void)
+{
+	const k_ticks_t interval = HCI_CMD_TIMEOUT.ticks / (CONFIG_BT_HCI_CMD_RETRANSMIT_COUNT + 1);
+
+	(void)k_work_reschedule_for_queue(&bt_tx_processor_workq, &bt_dev.cmd_retransmit_work,
+					  K_TICKS(interval));
+}
+#endif /* CONFIG_BT_HCI_CMD_RETRANSMIT */
 
 /**
  * This function shall not be called before init level APPLICATION.
@@ -7289,7 +7359,6 @@ void bt_tx_irq_raise(void)
 {
 	int __maybe_unused err;
 	LOG_DBG("kick TX");
-#if defined(CONFIG_BT_TX_PROCESSOR_THREAD)
 	err = k_work_submit_to_queue(&bt_tx_processor_workq, &tx_work);
 	__ASSERT(err >= 0, "%d", err);
 	/* Assertions:
@@ -7312,7 +7381,4 @@ void bt_tx_irq_raise(void)
 	 * disabled, the program will recover if bt_tx_irq_raise is
 	 * called again and is successful. No cleanup is needed.
 	 */
-#else
-	k_work_submit(&tx_work);
-#endif
 }
